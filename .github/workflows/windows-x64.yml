@@ -3,6 +3,19 @@
 name: RustDesk 1.5.5 Windows x64
 on:
   workflow_dispatch:
+    inputs:
+      id_server:
+        description: RustDesk ID server (host and optional port)
+        required: true
+        type: string
+      relay_server:
+        description: RustDesk relay server (host and optional port)
+        required: true
+        type: string
+      server_public_key:
+        description: RustDesk server public key (id_ed25519.pub)
+        required: true
+        type: string
 permissions:
   contents: read
 env:
@@ -191,7 +204,43 @@ jobs:
           head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-x64-windows-static-rel-out.log" || true
         shell: bash
 
+      - name: Set RustDesk server defaults in the Windows client
+        env:
+          RUSTDESK_ID_SERVER: ${{ inputs.id_server }}
+          RUSTDESK_RELAY_SERVER: ${{ inputs.relay_server }}
+          RUSTDESK_SERVER_PUBLIC_KEY: ${{ inputs.server_public_key }}
+        run: |
+          foreach ($address in @($env:RUSTDESK_ID_SERVER, $env:RUSTDESK_RELAY_SERVER)) {
+            if ($address -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]{1,5})?$') {
+              throw 'Expected a DNS name or IPv4 address with an optional port.'
+            }
+          }
+          if ($env:RUSTDESK_SERVER_PUBLIC_KEY -cnotmatch '^[A-Za-z0-9+/]{43}=$' -or
+              [Convert]::FromBase64String($env:RUSTDESK_SERVER_PUBLIC_KEY).Length -ne 32) {
+            throw 'Expected a base64-encoded 32-byte RustDesk server public key.'
+          }
+          $path = (Resolve-Path ./libs/hbb_common/src/config.rs).Path
+          $source = [IO.File]::ReadAllText($path)
+          $anchor = 'pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = Default::default();'
+          if (-not $source.Contains($anchor)) {
+            throw 'The RustDesk client defaults declaration has changed.'
+          }
+          $defaults = @'
+          pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = {
+                  RwLock::new(HashMap::from([
+                      ("custom-rendezvous-server".to_owned(), env!("RUSTDESK_ID_SERVER").to_owned()),
+                      ("relay-server".to_owned(), env!("RUSTDESK_RELAY_SERVER").to_owned()),
+                      ("key".to_owned(), env!("RUSTDESK_SERVER_PUBLIC_KEY").to_owned()),
+                  ]))
+              };
+          '@
+          [IO.File]::WriteAllText($path, $source.Replace($anchor, $defaults))
+
       - name: Build rustdesk
+        env:
+          RUSTDESK_ID_SERVER: ${{ inputs.id_server }}
+          RUSTDESK_RELAY_SERVER: ${{ inputs.relay_server }}
+          RUSTDESK_SERVER_PUBLIC_KEY: ${{ inputs.server_public_key }}
         run: |
           # Windows: build RustDesk
           # --hwcodec is shared by all Windows targets; per-target extras (e.g. --vram) come from the matrix
@@ -270,6 +319,10 @@ jobs:
           mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-x86_64.exe
 
       - name: Verify Windows executable and package the upstream license
+        env:
+          RUSTDESK_ID_SERVER: ${{ inputs.id_server }}
+          RUSTDESK_RELAY_SERVER: ${{ inputs.relay_server }}
+          RUSTDESK_SERVER_PUBLIC_KEY: ${{ inputs.server_public_key }}
         run: |
           $exe = Get-Item ./SignOutput/rustdesk-1.5.5-x86_64.exe
           $copyright = $exe.VersionInfo.LegalCopyright
@@ -278,12 +331,22 @@ jobs:
           }
           Copy-Item ./LICENCE ./SignOutput/LICENCE
           @(
+            "ID server: $env:RUSTDESK_ID_SERVER"
+            "Relay server: $env:RUSTDESK_RELAY_SERVER"
+            "Server public key: $env:RUSTDESK_SERVER_PUBLIC_KEY"
+          ) | Set-Content -Encoding ascii ./SignOutput/SERVER-CONFIG.txt
+          git -C ./libs/hbb_common diff -- src/config.rs |
+            Set-Content -Encoding utf8 ./SignOutput/client-server-defaults.patch
+          git diff -- libs/portable/build.rs |
+            Set-Content -Encoding utf8 ./SignOutput/portable-copyright.patch
+          @(
             'RustDesk 1.5.5 Windows x64'
             $copyright
             'License: GNU Affero General Public License, version 3'
             'Source: https://github.com/rustdesk/rustdesk/tree/c8fcee54fa301850cbe22190e0c2dc38ba4f67bf'
             "Source commit: $(git rev-parse HEAD)"
             "Submodules: $(git submodule status --recursive)"
+            'Local build changes: preset server defaults and copied the upstream copyright into the portable launcher.'
             'This executable was built from upstream source without an Authenticode signature.'
           ) | Set-Content -Encoding utf8 ./SignOutput/COPYRIGHT.txt
           $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe.FullName).Hash.ToLowerInvariant()
