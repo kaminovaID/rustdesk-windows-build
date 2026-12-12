@@ -65,19 +65,8 @@ jobs:
         run: |
           cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
           cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
-          if [[ "3.22.3" == "3.22.3" ]]; then
-            # Default Flutter 3.22.3: extended_text 14 needs a newer Dart, so downgrade for resolution.
-            sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
-            # The entries Flutter 3.22.3 with that downgrade resolves differently (mostly packages its
-            # SDK pins), as a diff against flutter/pubspec.lock so every other package keeps following
-            # it. To regenerate, with Flutter 3.22.3 on PATH: run the sed above and `flutter pub get`
-            # in flutter/, then save `git diff flutter/pubspec.lock` to it.
-            git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
-          else
-            # Flutter 3.44 bridge (Windows/macOS arm64, Linux riscv64): match those builds' source/pubspec state so
-            # the generated *.freezed.dart compiles against the same Flutter/freezed they resolve.
-            bash .github/patches/apply_flutter_3.44_source_patches.sh
-          fi
+          sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
           pushd flutter && flutter pub get --enforce-lockfile && popd
 
       - name: Run flutter rust bridge
@@ -121,9 +110,6 @@ jobs:
       - name: Restore bridge files
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          # arm64 is on Flutter 3.44, so it needs the bridge generated with the same Flutter
-          # (its *.freezed.dart must match the freezed the arm64 build resolves). x64 and every
-          # other platform keep the default 3.22.3-generated bridge.
           name: bridge-artifact
           path: ./
 
@@ -250,26 +236,27 @@ jobs:
               Write-Host "Ingore the printer driver error."
           }
 
-      - name: find Runner.res
-        # Windows: find Runner.res (compiled from ./flutter/windows/runner/Runner.rc), copy to ./Runner.res
-        # Runner.rc does not contain actual version, but Runner.res does
-        shell: bash
-        run: |
-          runner_res=$(find . -name "Runner.res");
-          if [ "$runner_res" == "" ]; then
-            echo "Runner.res: not found";
-          else
-            echo "Runner.res: $runner_res";
-            cp $runner_res ./libs/portable/Runner.res;
-            echo "list ./libs/portable/Runner.res";
-            ls -l ./libs/portable/Runner.res;
-          fi
-
       - name: Download RustDeskTempTopMostWindow artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: topmostwindow-artifacts-x64
           path: "./rustdesk"
+
+      - name: Preserve the upstream copyright in the portable launcher
+        run: |
+          $copyright = (Get-Item ./rustdesk/rustdesk.exe).VersionInfo.LegalCopyright
+          if ($copyright -notlike '*Purslane Tech Pte. Ltd.*') {
+            throw 'The built RustDesk application is missing the upstream copyright metadata.'
+          }
+          $literal = ConvertTo-Json -InputObject $copyright -Compress
+          $path = (Resolve-Path ./libs/portable/build.rs).Path
+          $source = [IO.File]::ReadAllText($path)
+          $anchor = 'match res.compile() {'
+          if (-not $source.Contains($anchor)) {
+            throw 'The RustDesk portable launcher resource build script has changed.'
+          }
+          $source = $source.Replace($anchor, ('res.set("LegalCopyright", ' + $literal + ');' + [Environment]::NewLine + '        ' + $anchor))
+          [IO.File]::WriteAllText($path, $source)
 
       - name: Build self-extracted executable
         shell: bash
